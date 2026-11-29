@@ -1,0 +1,8 @@
+{
+  "name": "recoding",
+  "version": "1.0.0",
+  "description": "Records a human-like replay of Claude's coding session in VS Code (typing, typos, pauses, file navigation, terminal runs) and saves it as a video next to your project.",
+  "author": { "name": "main-7o" },
+  "license": "MIT",
+  "keywords": ["recording", "video", "vscode", "replay", "screencast"]
+}

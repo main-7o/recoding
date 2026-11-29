@@ -1,0 +1,9 @@
+{
+  "name": "recoding",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Claude Code plugin: human-like VS Code replay video of Claude's coding session.",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test test/" }
+}

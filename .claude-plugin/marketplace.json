@@ -1,0 +1,12 @@
+{
+  "name": "recoding",
+  "owner": { "name": "main-7o" },
+  "description": "recoding: human-like VS Code screen recordings of Claude Code sessions.",
+  "plugins": [
+    {
+      "name": "recoding",
+      "source": "./",
+      "description": "Human-like VS Code screen recording of Claude's coding session."
+    }
+  ]
+}
