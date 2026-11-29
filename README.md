@@ -2,6 +2,17 @@
 
 **recoding is a Claude Code plugin that turns Claude's coding session into a screen recording of the work being done by hand in VS Code: mouse, keyboard, explorer, split editors, terminal and all.**
 
+![recoding demo: a new file is created from the explorer and typed out, the tests fail, the bug is fixed, the tests pass](docs/demo.gif)
+
+<sub>Rendered by recoding from a Claude Code session (highlights, sped up).</sub>
+
+```
+/plugin marketplace add main-7o/recoding
+/plugin install recoding@recoding
+```
+
+Then `/recoding:start`, let Claude build something, and `/recoding:render`.
+
 While Claude works, recoding quietly captures what it does. When you ask for the video, it starts VS Code **in the background**, replays the session at human speed with real mouse and keyboard input, and saves `recoding.mp4` next to your project. You can keep using your computer while it renders.
 
 What you see in the video:
