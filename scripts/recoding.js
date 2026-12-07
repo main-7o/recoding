@@ -13,7 +13,7 @@ const planner = require('../player/planner');
 const { connect } = require('../player/cdp');
 const { redact, isSecretFile } = require('./redact');
 
-const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
+const ROOT = path.resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd()); // relative (e.g. '.') would make the workspace the temp folder itself
 const DIR = path.join(ROOT, '.recoding');
 const PLAYER = path.join(__dirname, '..', 'player');
 const EXCLUDE = new Set(['.git', '.recoding', 'node_modules', '.venv', 'venv', '__pycache__', 'dist', 'build', 'out', 'target', '.next', '.nuxt', 'coverage', '.idea', '.vs']);
