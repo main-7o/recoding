@@ -2,7 +2,7 @@
 
 **recoding is a Claude Code plugin that turns Claude's coding session into a screen recording of the work being done by hand in VS Code: mouse, keyboard, explorer, split editors, terminal and all.** It also works with Codex, Gemini CLI, GitHub Copilot and Cursor, and can make a lightweight web replay instead of a video.
 
-![recoding demo: a new file is created from the explorer and typed out, the tests fail, the bug is fixed, the tests pass](docs/demo.gif)
+![recoding demo: a new file is created from the explorer and typed out, a similar function is copied and edited, the tests fail, the bug is fixed, a variable is renamed with Find/Replace and a helper is cut and moved to the top](docs/demo.gif)
 
 <sub>Rendered by recoding from a Claude Code session (highlights, sped up).</sub>
 
