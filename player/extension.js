@@ -10,13 +10,13 @@ const fs = require('fs');
 const path = require('path');
 const { plan, typing, norm } = require('./planner');
 const { connect } = require('./cdp');
-const { Human } = require('./human');
+const { Human, pace } = require('./human');
 
 let S, root, log, H;
 const MAIN = 0, SIDE = 1;
 const rand = Math.random;
 const raw = (ms) => new Promise((r) => setTimeout(r, ms));
-const sleep = (ms) => raw(Math.max(1, ms / (S.speed || 1)));
+const sleep = (ms) => pace(ms, S.speed || 1);
 const Pos = (l, c) => new vscode.Position(l, c);
 const fileUri = (rel) => vscode.Uri.joinPath(root, ...rel.split('/'));
 const same = (a, b) => !!a && !!b && a.fsPath.toLowerCase() === b.fsPath.toLowerCase();
@@ -31,6 +31,12 @@ async function until(fn, ms = 3000) {
 // ---------- editor geometry ----------
 const groupOf = (ed) => Math.max(0, (ed.viewColumn || 1) - 1);
 const vis = (ed) => { const r = ed.visibleRanges[0]; return r ? { top: r.start.line, bot: r.end.line } : { top: 0, bot: 0 }; };
+// How many lines fit on screen. visibleRanges stops at the last line of the file, so near the end
+// of a file it would say the view is "full" when most of it is empty.
+async function rows(ed) {
+  const a = await H.q('editorArea', groupOf(ed));
+  return a && a.lh ? Math.max(6, Math.floor(a.h / a.lh)) : Math.max(6, vis(ed).bot - vis(ed).top);
+}
 function visCol(ed, p) {
   const t = ed.document.lineAt(p.line).text, tab = Number(ed.options.tabSize) || 4;
   let v = 0;
@@ -51,9 +57,10 @@ async function mouseInEditor(ed) {
 async function scrollTo(ed, line, where = 'center') {
   await mouseInEditor(ed);
   let lpn = 5, stuck = 0;
+  const span = await rows(ed), last = ed.document.lineCount - 1;
   for (let i = 0; i < 40; i++) {
-    const { top, bot } = vis(ed), span = Math.max(6, bot - top);
-    const inView = line >= top + 1 && line <= bot - 2;
+    const { top, bot } = vis(ed);
+    const inView = line >= (top === 0 ? 0 : top + 1) && line <= (bot >= last ? bot : bot - 2);
     if (inView && (where !== 'top' || Math.abs(line - top - 2) <= span * 0.3)) return true;
     const diff = (where === 'top' ? line - 2 : line - Math.floor(span / 2)) - top;
     const n = Math.max(1, Math.min(6, Math.round(Math.abs(diff) / lpn))) * Math.sign(diff || 1);
@@ -105,6 +112,7 @@ async function moveCaret(ed, to, look = 0) {
   const len = ed.document.lineAt(to.line).text.length;
   const eol = len > 0 && to.character === len;
   const dl = to.line - cur.line;
+  let how = 'keys';
   if ((await focused(ed)) && Math.abs(dl) <= 3 && rand() < 0.85) {
     await closePopups();
     if (dl) await H.key(dl > 0 ? 'ArrowDown' : 'ArrowUp', Math.abs(dl), 90);
@@ -112,12 +120,14 @@ async function moveCaret(ed, to, look = 0) {
   } else {
     const { top, bot } = vis(ed);
     if (Math.abs(to.line - top) > (bot - top) * 5 && rand() < 0.4 && (await focused(ed))) {
+      how = 'goto';
       await gotoLine(ed, to.line);
       await horizontal(ed, to, eol);
     } else {
-      await scrollTo(ed, to.line);
+      const shown = await scrollTo(ed, to.line);
       if (look) await sleep(look);
       const p = await point(ed, to, eol);
+      how = `click ${shown ? 'inview' : 'notinview'} ${p ? Math.round(p.x) + ',' + Math.round(p.y) : 'nopoint'} top=${vis(ed).top}`;
       if (p) {
         await H.click(p.x + (eol ? 0 : 1.5), p.y);
         if (rand() < 0.35) await H.park();
@@ -131,7 +141,7 @@ async function moveCaret(ed, to, look = 0) {
     await sleep(40);
     now = ed.selection.active;
   }
-  if (!now.isEqual(to) || !ed.selection.isEmpty) { ed.selection = new vscode.Selection(to, to); log('caret corrected'); }
+  if (!now.isEqual(to) || !ed.selection.isEmpty) { log(`caret corrected ${now.line}:${now.character} -> ${to.line}:${to.character} (from ${cur.line}:${cur.character}${ed.selection.isEmpty ? '' : ', had selection'}, ${how})`); ed.selection = new vscode.Selection(to, to); }
 }
 
 let pendingKill = 0, clip = '';
@@ -145,9 +155,9 @@ async function select(ed, a) {
   } else if (a.how === 'line') {
     await moveCaret(ed, from);
     await H.key('Shift+End');
-  } else if (a.how === 'lines') {
+  } else if (a.how === 'lines' || a.how === 'block') { // block = whole lines picked up to copy
     const n = to.line - from.line;
-    if (n <= 2 && rand() < 0.45) { // Ctrl+Shift+K on each line, applied at 'del'
+    if (a.how === 'lines' && n <= 2 && rand() < 0.45) { // Ctrl+Shift+K on each line, applied at 'del'
       await moveCaret(ed, Pos(from.line, Math.min(ed.selection.active.character, ed.document.lineAt(from.line).text.length)));
       pendingKill = n;
       await sleep(a.d);
@@ -172,8 +182,8 @@ async function select(ed, a) {
 }
 
 async function keepInView(ed) {
-  const { top, bot } = vis(ed);
-  if (ed.selection.active.line >= bot - 3 && bot - top > 10 && rand() < 0.6) {
+  const { top } = vis(ed), n = await rows(ed);
+  if (n > 10 && ed.selection.active.line >= top + n - 4 && rand() < 0.6) {
     await mouseInEditor(ed);
     await H.wheel(2 + Math.floor(rand() * 3));
   }
@@ -215,6 +225,31 @@ async function play(ed, acts) {
         break;
       }
       case 'save': await sleep(a.d); await closePopups(); await H.key('Mod+S'); break;
+      case 'replace': { // Ctrl+H, type both fields, replace all
+        const want = norm(ed.document.getText()).split(a.from).join(a.to);
+        await sleep(a.d);
+        await closePopups();
+        await vscode.commands.executeCommand('editor.actions.findWithArgs', { isRegex: false, matchWholeWord: false, isCaseSensitive: true, preserveCase: false });
+        await sleep(250);
+        await H.key('Mod+A');
+        await typeKeys(a.from);
+        await sleep(400 + rand() * 500);
+        await H.key('Mod+H'); // from the find field this moves to the replace field
+        await sleep(200);
+        await H.key('Mod+A');
+        await typeKeys(a.to);
+        await sleep(700 + rand() * 900);
+        await H.key('Mod+Alt+Enter');
+        await sleep(600 + rand() * 600);
+        await H.key('Escape');
+        await sleep(200);
+        if (norm(ed.document.getText()) !== want) {
+          log('replace corrected');
+          const all = new vscode.Range(Pos(0, 0), ed.document.lineAt(ed.document.lineCount - 1).range.end);
+          await ed.edit((eb) => eb.replace(all, want));
+        }
+        break;
+      }
       case 'check':
         if (norm(ed.document.getText()) !== a.t) {
           log('text corrected');
@@ -477,7 +512,8 @@ const handlers = {
     if ((await Promise.race([entered, raw(3000).then(() => null)])) === null) { log('terminal input not received'); T.write('\r\n'); }
     T.hist.push(ev.command);
     await sleep(300 + rand() * 1100);
-    let lines = norm(ev.output).replace(/\s+$/, '').split('\n');
+    // a progress bar redraws its line with \r: show only its final state
+    let lines = String(ev.output || '').replace(/\r\n/g, '\n').replace(/\s+$/, '').split('\n').map((l) => l.slice(l.lastIndexOf('\r') + 1));
     if (lines.length === 1 && !lines[0]) lines = [];
     if (lines.length > 400) lines = ['...', ...lines.slice(-400)];
     for (const l of lines) { T.write(l + '\r\n'); await sleep(lines.length > 80 ? 6 : 20 + rand() * 50); }
@@ -509,14 +545,18 @@ async function run() {
   await raw(1000);
   markReferences(S.events);
   let sideSince = -1;
+  const spent = {};
   for (let i = 0; i < S.events.length; i++) {
     const ev = S.events[i];
     try {
       if (vscode.window.tabGroups.all.length > 1 && sideSince >= 0 && i - sideSince > 6 && ev.type !== 'cmd' && rand() < 0.6) { await closeSide(); sideSince = -1; }
       if (ev.ref) sideSince = i;
+      const t0 = Date.now();
       await handlers[ev.type](ev);
+      spent[ev.type] = (spent[ev.type] || 0) + (Date.now() - t0) * (S.speed || 1);
     } catch (e) { log(ev.type + ' ' + (ev.file || '') + ': ' + (e && e.stack)); }
   }
+  log('time per kind at 1x: ' + Object.entries(spent).map(([k, v]) => `${k} ${Math.round(v / 1000)}s`).join(', '));
   await sleep(2500);
 }
 
@@ -525,8 +565,11 @@ exports.activate = async function () {
   if (!p || !fs.existsSync(p)) return;
   S = JSON.parse(fs.readFileSync(p, 'utf8'));
   log = (m) => fs.appendFileSync(S.logFile, new Date().toISOString() + ' ' + m + '\n');
+  // lets the renderer tell "still working on a long edit" from "VS Code hung"
+  const beat = setInterval(() => { try { fs.writeFileSync(S.beatFile, String(Date.now())); } catch {} }, 2000);
   let status = 'ok';
   try { await run(); } catch (e) { status = 'error'; log('fatal: ' + (e && e.stack)); }
+  clearInterval(beat);
   fs.writeFileSync(S.doneFile, status);
   await raw(2500); // the recorder stops in the meantime
   for (const k of Object.keys(terms)) terms[k].t.dispose();

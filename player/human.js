@@ -6,6 +6,17 @@
 
 const rand = Math.random;
 
+// One clock for every planned delay. Time spent sending input (DevTools round trips, DOM lookups)
+// is taken out of the next wait instead of added to it, so the replay keeps the planned pace.
+let clock = 0;
+function pace(ms, speed) {
+  const now = Date.now();
+  if (now - clock > 250) clock = now; // fell far behind (a slow scroll, a lookup): don't rush to catch up
+  clock += Math.max(1, ms / speed);
+  const wait = clock - now;
+  return wait > 0 ? new Promise((r) => setTimeout(r, wait)) : Promise.resolve();
+}
+
 // Runs inside the VS Code page. Pointer overlay, small window-chrome fixes, and DOM lookups.
 function PAGE(platform) {
   if (window.__h) return;
@@ -78,7 +89,12 @@ function PAGE(platform) {
   const active = () => { let a = document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; return a; };
   window.__h = {
     groups: () => groups().map(R),
-    editorArea(g) { const e = editorOf(g); const s = e && e.querySelector('.editor-scrollable'); return s ? R(s) : null; },
+    editorArea(g) {
+      const e = editorOf(g), s = e && e.querySelector('.editor-scrollable');
+      if (!s) return null;
+      const l = e.querySelector('.view-lines .view-line');
+      return { ...R(s), lh: (l && l.getBoundingClientRect().height) || 19 };
+    },
     // pixel position of a caret column (vis = visual column, tabs expanded) or null when off-screen
     point(g, line, vis, eol) {
       const e = editorOf(g);
@@ -87,7 +103,7 @@ function PAGE(platform) {
       const num = [...e.querySelectorAll('.margin-view-overlays .line-numbers')].find((n) => n.textContent.trim() === String(line + 1));
       if (!num) return null;
       const nb = R(num), y = nb.y + nb.h / 2;
-      if (y < sc.y + nb.h * 0.6 || y > sc.y + sc.h - nb.h * 1.2) return null;
+      if (nb.y < sc.y - nb.h * 0.1 || y > sc.y + sc.h - nb.h * 1.2) return null; // the first line of a top-scrolled file has its centre at 0.5 lines: still clickable
       const vl = [...e.querySelectorAll('.view-lines .view-line')].find((v) => { const b = R(v); return y >= b.y && y < b.y + b.h; });
       const left = R(e.querySelector('.lines-content')).x;
       let x = left, end = left;
@@ -188,7 +204,7 @@ class Human {
     this.mod = platform === 'darwin' ? 4 : 2; // Cmd : Ctrl
     this.x = 960; this.y = 540;
   }
-  sleep(ms) { return new Promise((r) => setTimeout(r, Math.max(1, ms / this.speed))); }
+  sleep(ms) { return pace(ms, this.speed); }
   async init() {
     const r = await this.cdp.send('Runtime.evaluate', { expression: `(${PAGE})(${JSON.stringify(this.platform)})` });
     if (r && r.exceptionDetails) throw new Error('page helper failed: ' + ((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text));
@@ -282,4 +298,4 @@ class Human {
   insert(text) { return this.cdp.send('Input.insertText', { text }); }
 }
 
-module.exports = { Human };
+module.exports = { Human, pace };

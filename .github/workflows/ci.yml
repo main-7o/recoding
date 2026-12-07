@@ -1,0 +1,55 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
+      - name: scenario dry run (hooks -> timeline -> plan)
+        shell: bash
+        run: |
+          node test/e2e/scenario.js "$RUNNER_TEMP/e2e"
+          cd "$RUNNER_TEMP/e2e" && CLAUDE_PROJECT_DIR="$PWD" node "$GITHUB_WORKSPACE/scripts/recoding.js" render --dry-run
+
+  # Full render in a real VS Code under Xvfb. Manual for now: Linux rendering is new.
+  render-linux:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install VS Code, ffmpeg, Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg xvfb wget gpg
+          wget -qO- https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor > packages.microsoft.gpg
+          sudo install -D -o root -g root -m 644 packages.microsoft.gpg /etc/apt/keyrings/packages.microsoft.gpg
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/code stable main" | sudo tee /etc/apt/sources.list.d/vscode.list
+          sudo apt-get update && sudo apt-get install -y code
+      - name: render the scenario
+        run: |
+          node test/e2e/scenario.js "$RUNNER_TEMP/e2e"
+          cd "$RUNNER_TEMP/e2e" && CLAUDE_PROJECT_DIR="$PWD" node "$GITHUB_WORKSPACE/scripts/recoding.js" render --target 3m --out e2e.mp4
+          ffprobe -v error -show_entries format=duration -of csv=p=0 e2e.mp4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-video
+          path: ${{ runner.temp }}/e2e/*.mp4
+          if-no-files-found: ignore

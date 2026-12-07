@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  :root { color-scheme: dark; --bg: #1e1e1e; --side: #252526; --line: #3c3c3c; --fg: #cccccc; --dim: #9d9d9d; --acc: #0e639c; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #app { display: grid; grid-template-columns: 220px 1fr; grid-template-rows: 1fr 44px; height: 100%; }
+  #side { grid-row: 1; background: var(--side); overflow: auto; border-right: 1px solid var(--line); }
+  #side h2 { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--dim); margin: 12px 12px 6px; }
+  #side ul { list-style: none; margin: 0; padding: 0; }
+  #side li { padding: 3px 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #files li.on { background: #37373d; color: #fff; }
+  #files li.new { color: #73c991; }
+  #steps li { cursor: pointer; color: var(--dim); }
+  #steps li:hover { color: var(--fg); }
+  #steps li.on { color: #fff; background: #04395e; }
+  #main { grid-row: 1; display: grid; grid-template-rows: 30px 1fr 34%; min-width: 0; min-height: 0; }
+  #tab { background: var(--side); display: flex; align-items: center; padding: 0 12px; border-bottom: 1px solid var(--line); color: #fff; gap: 8px; min-width: 0; }
+  #status { color: var(--dim); margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #editor { min-height: 0; }
+  #term { background: #181818; border-top: 1px solid var(--line); margin: 0; padding: 8px 12px; overflow: auto; font: 13px/1.4 Consolas, "Cascadia Mono", Menlo, monospace; white-space: pre-wrap; word-break: break-all; }
+  #bar { grid-column: 1 / 3; display: flex; align-items: center; gap: 10px; padding: 0 12px; background: var(--acc); color: #fff; }
+  #bar button, #bar select { background: transparent; color: #fff; border: 1px solid rgba(255,255,255,.5); border-radius: 3px; font: inherit; padding: 3px 9px; cursor: pointer; }
+  #bar button:focus-visible, #bar select:focus-visible, #seek:focus-visible, #steps li:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+  #bar select option { color: #000; }
+  #seek { flex: 1; accent-color: #fff; min-width: 60px; }
+  #time { font-variant-numeric: tabular-nums; min-width: 92px; text-align: right; }
+  #bar a { color: #fff; text-decoration: none; }
+  #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; background: var(--bg); }
+  @media (max-width: 700px) { #app { grid-template-columns: 1fr; } #side { display: none; } #bar { grid-column: 1; } #bar a { display: none; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <nav id="side" aria-label="Session">
+    <h2>Explorer</h2><ul id="files"></ul>
+    <h2>Timeline</h2><ul id="steps"></ul>
+  </nav>
+  <main id="main">
+    <div id="tab"><span id="fname"></span><span id="status"></span></div>
+    <div id="editor" role="region" aria-label="Editor"></div>
+    <pre id="term" aria-label="Terminal"></pre>
+  </main>
+  <div id="bar">
+    <button id="play" type="button">Play</button>
+    <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Position">
+    <span id="time">0:00 / 0:00</span>
+    <label>Speed <select id="speed"><option>0.5</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select></label>
+    <a href="https://github.com/main-7o/recoding" target="_blank" rel="noopener">recoding</a>
+  </div>
+</div>
+<div id="err" role="alert"></div>
+<script>const DATA = __DATA__;</script>
+<script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+if (typeof require === 'undefined') { $('err').style.display = 'flex'; $('err').textContent = 'This replay loads its editor (Monaco) from cdn.jsdelivr.net. Check the connection and reload.'; }
+else { require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs' } }); require(['vs/editor/editor.main'], start); }
+
+function start() {
+  const editor = monaco.editor.create($('editor'), { theme: 'vs-dark', readOnly: true, automaticLayout: true, fontSize: 14, scrollBeyondLastLine: false, cursorBlinking: 'smooth' });
+  const prompt = DATA.prompt || '$ ';
+  const models = {}, created = new Set();
+  const model = (f) => {
+    if (!models[f]) { models[f] = monaco.editor.createModel('', undefined, monaco.Uri.file('/' + f)); models[f].setEOL(monaco.editor.EndOfLineSequence.LF); }
+    return models[f];
+  };
+  for (const f of Object.keys(DATA.files)) model(f);
+
+  // ---- every step becomes timed ops [time, fn(fast)]; fast = seeking, skip scrolling ----
+  const ops = [], chapters = [];
+  let T = 0;
+  const at = (d, fn) => { T += Math.max(0, d || 0); ops.push([T, fn]); };
+  let cur = null, clip = '', term = '', status = '', fixes = 0;
+  const pos = (line, ch) => ({ lineNumber: line + 1, column: ch + 1 });
+  const focus = (f) => { cur = f; if (editor.getModel() !== models[f]) editor.setModel(models[f]); };
+  const insert = (m, text) => {
+    const sel = editor.getSelection(), start = m.getOffsetAt(sel.getStartPosition());
+    m.applyEdits([{ range: sel, text }]);
+    editor.setPosition(m.getPositionAt(start + text.length));
+  };
+  const reveal = (fast) => { if (!fast) editor.revealPositionInCenterIfOutsideViewport(editor.getPosition()); };
+
+  DATA.steps.forEach((s, i) => {
+    chapters.push({ t: T, i, label: s.type === 'cmd' ? '$ ' + s.command : s.type === 'search' ? 'search: ' + s.query : (s.type === 'read' ? 'read ' : 'edit ') + s.file });
+    if (s.type === 'edit') {
+      const m = models[s.file];
+      at(600, () => { if (DATA.files[s.file] === null) created.add(s.file); focus(s.file); editor.setPosition(pos(0, 0)); status = 'editing'; });
+      for (const o of s.ops) {
+        switch (o[0]) {
+          case 'i': for (let k = 0; k < o[1].length; k++) { const c = o[1][k]; at(o[2][k], (fast) => { insert(m, c); reveal(fast); }); } break;
+          case 't': at(o[2], (fast) => { insert(m, o[1]); reveal(fast); }); break;
+          case 'p': at(o[2], (fast) => { insert(m, o[1] === null ? clip : o[1]); reveal(fast); }); break;
+          case 'm': at(o[3], (fast) => { editor.setPosition(pos(o[1], o[2])); reveal(fast); }); break;
+          case 's': at(o[5], (fast) => { editor.setSelection(new monaco.Range(o[1] + 1, o[2] + 1, o[3] + 1, o[4] + 1)); reveal(fast); }); break;
+          case 'c': at(o[1], () => { clip = m.getValueInRange(editor.getSelection()); }); break;
+          case 'd': at(o[1], () => insert(m, '')); break;
+          case 'b': at(o[1], (fast) => { const p = editor.getPosition(), off = m.getOffsetAt(p); if (off > 0) { editor.setSelection(monaco.Range.fromPositions(m.getPositionAt(off - 1), p)); insert(m, ''); } reveal(fast); }); break;
+          case 'k': at(o[2], (fast) => { if (!fast) editor.revealLineInCenter(o[1] + 1); }); break;
+          case 'r': at(o[3], () => { status = 'replace all: ' + o[1] + ' → ' + o[2]; const p = editor.getPosition(); m.setValue(m.getValue().split(o[1]).join(o[2])); editor.setPosition(p); }); break;
+          case 'w': at(o[1], () => {}); break;
+        }
+      }
+      at(400, () => { if (m.getValue() !== s.after) { m.setValue(s.after); fixes++; } status = 'saved'; }); // safety net, like the video's checkpoints
+    } else if (s.type === 'read') {
+      at(500, (fast) => { focus(s.file); editor.setPosition(pos(s.line, 0)); if (!fast) editor.revealLineNearTop(s.line + 1); status = 'reading'; });
+      at(3500, () => {});
+    } else if (s.type === 'search') {
+      at(300, () => { status = 'search: ' + s.query; });
+      at(2500, () => {});
+    } else if (s.type === 'cmd') {
+      at(500, () => { term += prompt; status = 'terminal'; });
+      for (const c of s.command) at(55 + (c === ' ' ? 40 : 0), () => { term += c; });
+      at(400, () => { term += '\n'; });
+      const lines = s.output.replace(/\r\n/g, '\n').replace(/\s+$/, '').split('\n').map((l) => l.slice(l.lastIndexOf('\r') + 1));
+      if (lines.length > 1 || lines[0]) for (const l of lines.slice(-300)) at(lines.length > 60 ? 5 : 30, () => { term += l + '\n'; });
+      at(1500, () => {});
+    }
+  });
+  at(1500, () => { status = 'done'; });
+  const total = T;
+
+  // ---- state ----
+  let next = 0;
+  function reset() {
+    for (const f of Object.keys(DATA.files)) models[f].setValue(DATA.files[f] || '');
+    created.clear(); clip = ''; term = ''; status = ''; cur = null; next = 0;
+  }
+  function advance(t, fast) { while (next < ops.length && ops[next][0] <= t) ops[next++][1](fast); }
+  const fmt = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  function paint(t) {
+    $('fname').textContent = cur || '';
+    $('status').textContent = status;
+    const shown = term.length > 60000 ? term.slice(-60000) : term;
+    if ($('term').textContent !== shown) { $('term').textContent = shown; $('term').scrollTop = $('term').scrollHeight; }
+    $('seek').value = Math.round((t / total) * 1000);
+    $('time').textContent = fmt(t / speed) + ' / ' + fmt(total / speed);
+    let ci = -1;
+    for (const c of chapters) if (c.t <= t) ci = c.i;
+    for (const li of $('steps').children) li.classList.toggle('on', +li.dataset.i === ci);
+    for (const li of $('files').children) { li.classList.toggle('on', li.dataset.f === cur); li.classList.toggle('new', created.has(li.dataset.f)); }
+  }
+
+  for (const f of Object.keys(DATA.files).sort()) { const li = document.createElement('li'); li.textContent = f; li.title = f; li.dataset.f = f; $('files').append(li); }
+  for (const c of chapters) {
+    const li = document.createElement('li'); li.textContent = c.label; li.title = c.label; li.dataset.i = c.i; li.tabIndex = 0;
+    const go = () => seek(c.t + 1);
+    li.onclick = go; li.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } };
+    $('steps').append(li);
+  }
+
+  // ---- playback ----
+  let clock = 0, playing = false, last = 0, speed = DATA.speed > 0 ? DATA.speed : 1;
+  if (![...$('speed').options].some((o) => +o.value === speed)) $('speed').append(new Option(String(speed)));
+  $('speed').value = String(speed);
+  function seek(t) {
+    clock = Math.max(0, Math.min(total, t));
+    reset(); advance(clock, true);
+    if (cur) editor.revealPositionInCenter(editor.getPosition());
+    paint(clock);
+  }
+  function tick(now) {
+    if (!playing) return;
+    clock += (now - last) * speed; last = now;
+    advance(clock, false); paint(clock);
+    if (clock >= total) setPlaying(false); else requestAnimationFrame(tick);
+  }
+  function setPlaying(p) {
+    if (p && clock >= total) seek(0);
+    playing = p; $('play').textContent = p ? 'Pause' : 'Play';
+    if (p) { last = performance.now(); requestAnimationFrame(tick); }
+  }
+  $('play').onclick = () => setPlaying(!playing);
+  $('seek').oninput = () => seek((+$('seek').value / 1000) * total);
+  $('speed').onchange = () => { speed = +$('speed').value; paint(clock); };
+  document.addEventListener('keydown', (e) => { if (e.key === ' ' && e.target === document.body) { e.preventDefault(); setPlaying(!playing); } });
+  seek(0);
+  window.recodingReplay = { total, seek, fixes: () => fixes, files: () => Object.fromEntries(Object.entries(models).map(([f, mm]) => [f, mm.getValue()])) }; // for tests
+}
+</script>
+</body>
+</html>

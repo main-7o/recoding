@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// recoding CLI: start | stop | status | render [--dry-run] [--speed N] [--out FILE] [--keep]
+// recoding CLI: start | stop | status | render [--dry-run] [--speed N | --target 5m] [--out FILE] [--keep]
+//               | watch | init --agent cursor|gemini|codex|copilot | uninstall --agent NAME
 // Run from the project directory (or set CLAUDE_PROJECT_DIR).
 'use strict';
 const fs = require('fs');
@@ -10,6 +11,7 @@ const net = require('net');
 const { spawn, spawnSync } = require('child_process');
 const planner = require('../player/planner');
 const { connect } = require('../player/cdp');
+const { redact, isSecretFile } = require('./redact');
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const DIR = path.join(ROOT, '.recoding');
@@ -48,7 +50,28 @@ function config() {
   if (opt('--speed')) c.speed = Number(opt('--speed'));
   if (opt('--out')) c.output = opt('--out');
   if (!(c.speed > 0)) die('speed must be a positive number');
+  const t = opt('--target') || (c.targetMinutes && !opt('--speed') ? String(c.targetMinutes) : ''); // --speed on the command line beats the config target
+  if (t) {
+    if (opt('--speed') && opt('--target')) die('use either --speed or --target, not both');
+    const m = /^(\d+(?:\.\d+)?)\s*(s|m|min)?$/i.exec(t.trim());
+    if (!m || !(Number(m[1]) > 0)) die(`bad target "${t}" (examples: 5m, 90s, 3)`);
+    c.target = Number(m[1]) * (/^s$/i.test(m[2] || '') ? 1000 : 60000);
+  }
   return c;
+}
+
+// --target: shorter takes more pasting of long insertions first, then a faster replay (capped, then not).
+function fitTarget(events, base, c) {
+  if (!c.target) return;
+  const first = c.planner.pasteChars || planner.DEFAULTS.pasteChars;
+  let ms = 0;
+  for (const pc of [first, 3000, 1500, 800].filter((x) => x <= first)) {
+    c.planner = { ...c.planner, pasteChars: pc };
+    ms = estimate(events, base, { ...c, speed: 1 });
+    if (ms / c.target <= 4) break;
+  }
+  c.speed = Math.max(1, Math.round((ms / c.target) * 10) / 10);
+  console.log(`recoding: target ${fmt(c.target)} -> speed ${c.speed}, typing at most ${c.planner.pasteChars} chars per insertion`);
 }
 
 function load() {
@@ -60,9 +83,10 @@ function load() {
   const base = {};
   const bd = path.join(DIR, 'base');
   if (fs.existsSync(bd)) for (const f of fs.readdirSync(bd)) {
-    try { const b = JSON.parse(fs.readFileSync(path.join(bd, f), 'utf8')); base[b.file] = b.content; } catch {}
+    try { const b = JSON.parse(fs.readFileSync(path.join(bd, f), 'utf8')); if (!isSecretFile(b.file)) base[b.file] = b.content; } catch {}
   }
-  return { events, base };
+  // timelines recorded before secret files were skipped may still hold them
+  return { events: events.filter((e) => !(e.file && isSecretFile(e.file))), base };
 }
 
 function filterEvents(events, c) {
@@ -77,8 +101,10 @@ function estimate(events, base, c) {
   for (const e of events) {
     if (e.type === 'edit') {
       const before = e.file in state ? state[e.file] || '' : readOr(path.join(ROOT, e.file));
-      // + opening the file and moving the mouse around, which the plan doesn't time
-      ms += planner.duration(planner.plan(before, e.content, { ...c.planner, seed: ++n, file: e.file })) * 1.15 + 4000;
+      // + opening the file, which the plan doesn't time
+      const acts = planner.plan(before, e.content, { ...c.planner, seed: ++n, file: e.file });
+      // the player's own caret travel (arrows, clicks, scrolling) per move/select: ~2.3s measured on a 1920x1080 render
+      ms += planner.duration(acts) * 1.15 + acts.filter((a) => a.k === 'move' || a.k === 'select').length * 2300 + 4000;
       state[e.file] = e.content;
     } else if (e.type === 'read') ms += 8000;
     else if (e.type === 'search') ms += 6000;
@@ -165,11 +191,12 @@ function findCodeExe(c) {
     try { real = fs.realpathSync(cli); } catch {}
     const bin = path.dirname(real);
     if (WIN) cands.push(path.join(bin, '..', 'Code.exe'), path.join(bin, '..', 'Code - Insiders.exe'));
-    else if (MAC) cands.push(path.join(bin, '../../../../MacOS/Electron'), path.join(bin, '../../../../MacOS/Code'));
+    // the CLI lives in <App>.app/Contents/Resources/app/bin
+    else if (MAC) cands.push(path.join(bin, '../../../MacOS/Electron'), path.join(bin, '../../../MacOS/Code'));
     else cands.push(path.join(bin, '..', 'code'), path.join(bin, '..', 'code-insiders'));
   }
   if (WIN) cands.push(path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Microsoft VS Code', 'Code.exe'), path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft VS Code', 'Code.exe'));
-  else if (MAC) cands.push('/Applications/Visual Studio Code.app/Contents/MacOS/Electron', '/Applications/Visual Studio Code.app/Contents/MacOS/Code');
+  else if (MAC) for (const a of ['/Applications', path.join(os.homedir(), 'Applications')]) cands.push(`${a}/Visual Studio Code.app/Contents/MacOS/Electron`, `${a}/Visual Studio Code.app/Contents/MacOS/Code`);
   else cands.push('/usr/share/code/code', '/snap/code/current/usr/share/code/code');
   return cands.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }) || null;
 }
@@ -209,7 +236,7 @@ async function capture(cdp, file, c) {
   const ff = spawn(c.ffmpegPath, ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(c.fps), '-c:v', 'mjpeg', '-i', '-',
     '-vf', `scale=${c.width}:${c.height}:force_original_aspect_ratio=decrease,pad=${c.width}:${c.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`,
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-movflags', '+faststart', file], { stdio: ['pipe', 'ignore', 'pipe'] });
-  let err = '', last = null, written = 0;
+  let err = '', last = null, written = 0, lagged = false;
   ff.stderr.on('data', (d) => (err += d));
   ff.stdin.on('error', () => {});
   cdp.on((m, p) => {
@@ -222,12 +249,15 @@ async function capture(cdp, file, c) {
   // the screencast only sends frames when something changes; repeat the latest one at a fixed rate
   const timer = setInterval(() => {
     if (!last) return;
+    // ffmpeg falling behind: don't queue without bound; the catch-up below repeats the newest frame, so length stays right
+    if (ff.stdin.writableLength > 64 * 1024 * 1024) { lagged = true; return; }
     const due = Math.floor(((Date.now() - t0) * c.fps) / 1000);
     for (; written < due; written++) ff.stdin.write(last);
   }, 1000 / c.fps / 2);
   return {
     async stop() {
       clearInterval(timer);
+      if (lagged) console.log('recoding: the encoder fell behind at times; some in-between frames were dropped');
       await cdp.send('Page.stopScreencast').catch(() => {});
       ff.stdin.end();
       await Promise.race([exited(ff), sleep(120000)]);
@@ -255,6 +285,22 @@ function scrubber(name) {
   };
   const rules = [...variants(path.resolve(ROOT), fakeRoot(name)), ...variants(os.homedir(), fakeHome)];
   return (s) => rules.reduce((t, [re, to]) => t.replace(re, () => to), String(s || ''));
+}
+
+// Waits for the player to finish. Fails only when VS Code is gone or stops sending its heartbeat,
+// so a long but healthy replay is never cut off by a guessed timeout.
+async function waitDone(files, isGone, limit) {
+  const t0 = Date.now();
+  let seen = t0;
+  for (;;) {
+    if (fs.existsSync(files.doneFile)) return null;
+    if (isGone()) return 'VS Code closed before the replay finished';
+    // compare the file's age, not its text: a read can land mid-write and see an empty file
+    try { seen = Math.max(seen, fs.statSync(files.beatFile).mtimeMs); } catch {}
+    if (Date.now() - seen > 90000) return 'the player stopped responding';
+    if (Date.now() - t0 > limit) return 'the replay took far longer than expected';
+    await sleep(500);
+  }
 }
 
 async function waitFile(f, ms, alsoStop) {
@@ -291,7 +337,11 @@ function status() {
   console.log(`recording: ${fs.existsSync(path.join(DIR, 'active')) ? 'ON' : 'OFF'}`);
   console.log(`events: ${events.length} ${JSON.stringify(by)}`);
   console.log(`files touched: ${Object.keys(base).length}`);
-  console.log(`estimated video length: ${fmt(estimate(filterEvents(events, c), base, c))} at speed ${c.speed}`);
+  const ev = filterEvents(events, c);
+  fitTarget(ev, base, c);
+  const last = events.length ? new Date(events[events.length - 1].t).toLocaleString() : 'never';
+  console.log(`last event: ${last}`);
+  console.log(`estimated video length: ${fmt(estimate(ev, base, c))} at speed ${c.speed}`);
 }
 
 async function render() {
@@ -299,9 +349,20 @@ async function render() {
   const { events: all, base } = load();
   const events = filterEvents(all, c);
   if (!events.some((e) => e.type === 'edit')) die('nothing recorded yet. Run "start" before coding.');
+  fitTarget(events, base, c);
   const est = estimate(events, base, c);
   console.log(`recoding: ${events.length} events, estimated ${fmt(est)} of video`);
   if (flag('--dry-run')) return;
+  if (flag('--html')) {
+    const name = path.basename(ROOT);
+    const out = path.resolve(ROOT, opt('--out') || c.output.replace(/\.[^./\\]+$/, '') + '.html');
+    const { buildHtml } = require('./html');
+    fs.writeFileSync(out, buildHtml({ name, events, base, root: ROOT, plannerOpts: c.planner, speed: c.speed, redact, scrub: scrubber(name), prompt: prompts(c, name).bash.replace(/\x1b\[[0-9;]*m/g, '') }));
+    const outList = path.join(DIR, 'outputs'); // keep it out of later videos' explorer, like rendered videos
+    if (!readOr(outList).split(/\r?\n/).some((l) => l && path.resolve(ROOT, l) === out)) { fs.mkdirSync(DIR, { recursive: true }); fs.appendFileSync(outList, path.relative(ROOT, out) + '\n'); }
+    console.log(`recoding: done -> ${out} (${Math.round(fs.statSync(out).size / 1024)} KB; open it in a browser or host it as a static page)`);
+    return;
+  }
 
   const probe = (bin, a) => {
     const r = process.platform === 'win32' ? spawnSync([winBin(bin), ...a].join(' '), { shell: true }) : spawnSync(bin, a);
@@ -315,14 +376,31 @@ async function render() {
 
   const name = path.basename(ROOT);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'recoding-'));
+  let ok = false;
+  try {
+    ok = await renderIn(tmp, name, c, events, base, est, exe);
+  } finally { // the temp copy holds the user's project: never leave it behind unless asked
+    if (flag('--keep')) console.log('recoding: kept temp files in ' + tmp);
+    else fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  if (!ok) process.exitCode = 1;
+}
+
+async function renderIn(tmp, name, c, events, base, est, exe) {
+  // Input can't keep up past ~2x (every key is a DevTools round trip), so faster videos are
+  // replayed at <=2x and sped up afterwards by a whole factor, which drops frames evenly (no judder).
+  const squeeze = c.speed <= 2 ? 1 : Math.ceil(c.speed / 2), play = c.speed / squeeze;
   const ws = path.join(tmp, name), rec = path.join(tmp, '.rec');
   fs.mkdirSync(rec);
   const outAbs = path.resolve(ROOT, c.output);
+  // videos rendered earlier (under any name) must not show up in the replayed explorer
+  const outList = path.join(DIR, 'outputs');
+  const pastOutputs = new Set(readOr(outList).split('\n').filter(Boolean).map((p) => path.resolve(ROOT, p)));
   console.log('recoding: preparing workspace ' + ws);
   fs.cpSync(ROOT, ws, {
     recursive: true,
     filter: (src) => {
-      if (path.resolve(src) === outAbs) return false;
+      if (path.resolve(src) === outAbs || pastOutputs.has(path.resolve(src))) return false;
       if (EXCLUDE.has(path.basename(src)) && src !== ROOT) return false;
       try { return fs.statSync(src).size < 50 * 1024 * 1024; } catch { return false; }
     },
@@ -330,7 +408,7 @@ async function render() {
   for (const [f, content] of Object.entries(base)) { // rewind touched files to how they were before Claude
     const p = path.join(ws, f);
     if (content === null) fs.rmSync(p, { force: true });
-    else { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, content); }
+    else { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, redact(content)); }
   }
 
   const counts = {};
@@ -339,19 +417,23 @@ async function render() {
   for (const f of new Set(events.filter((e) => e.type === 'edit' && !fs.existsSync(path.join(ws, e.file))).map((e) => e.file))) counts[path.basename(f)] = (counts[path.basename(f)] || 0) + 1;
 
   const port = await freePort();
-  const files = { readyFile: path.join(rec, 'ready'), goFile: path.join(rec, 'go'), doneFile: path.join(rec, 'done'), logFile: path.join(rec, 'player.log') };
+  const files = { readyFile: path.join(rec, 'ready'), goFile: path.join(rec, 'go'), doneFile: path.join(rec, 'done'), logFile: path.join(rec, 'player.log'), beatFile: path.join(rec, 'beat') };
   const scriptPath = path.join(rec, 'script.json');
   const scrub = scrubber(name);
   fs.writeFileSync(scriptPath, JSON.stringify({
-    projectName: name, ...files, port, speed: c.speed, planner: c.planner, prompts: prompts(c, name),
+    projectName: name, ...files, port, speed: play, planner: c.planner, prompts: prompts(c, name),
     dupNames: Object.keys(counts).filter((k) => counts[k] > 1),
-    events: events.map(({ t, ...e }) => (e.type === 'cmd' ? { ...e, command: scrub(e.command), output: scrub(e.output) } : e)),
+    events: events.map(({ t, ...e }) => (e.type === 'cmd' ? { ...e, command: scrub(redact(e.command)), output: scrub(redact(e.output)) }
+      : e.type === 'edit' ? { ...e, content: redact(e.content) } : e)),
   }));
 
   const ud = path.join(rec, 'user-data'), ext = path.join(rec, 'extensions'), vsix = path.join(rec, 'recoding-player.vsix');
   buildVsix(vsix);
-  const inst = spawnCode(c.codePath, ['--user-data-dir', ud, '--extensions-dir', ext, '--install-extension', vsix, '--force'], { stdio: 'ignore' });
-  if ((await exited(inst)) !== 0) die('could not install the player extension into the isolated VS Code profile');
+  const env = { ...process.env };
+  // inherited from a VS Code terminal they'd hand the install and the launch to the user's own VS Code
+  for (const k of Object.keys(env)) if (/^(ELECTRON_|VSCODE_)/.test(k)) delete env[k];
+  const inst = spawnCode(c.codePath, ['--user-data-dir', ud, '--extensions-dir', ext, '--install-extension', vsix, '--force'], { stdio: 'ignore', env });
+  if ((await exited(inst)) !== 0) throw new Error('could not install the player extension into the isolated VS Code profile');
   fs.mkdirSync(path.join(ud, 'User'), { recursive: true });
   fs.writeFileSync(path.join(ud, 'User', 'settings.json'), JSON.stringify({
     'recoding.script': scriptPath,
@@ -413,10 +495,11 @@ async function render() {
     'terminal.integrated.confirmOnExit': 'never',
     'terminal.integrated.confirmOnKill': 'never',
     ...c.vscodeSettings,
+    // the player finds lines by their numbers; these can't be overridden
+    'recoding.script': scriptPath,
+    'editor.lineNumbers': 'on',
   }, null, 2));
 
-  const env = { ...process.env };
-  for (const k of Object.keys(env)) if (/^(ELECTRON_|VSCODE_)/.test(k)) delete env[k]; // inherited from a VS Code terminal they'd hijack the launch
   const vsArgs = ['--user-data-dir', ud, '--extensions-dir', ext, `--remote-debugging-port=${port}`,
     // keep painting while hidden or covered by other windows
     '--disable-features=CalculateNativeWinOcclusion', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling',
@@ -435,13 +518,18 @@ async function render() {
   code.on('close', () => (codeGone = true));
   code.on('error', (e) => { codeGone = true; console.error('recoding: could not start VS Code: ' + e.message); });
 
-  let cdp = null, cap = null, ok = false;
+  let cdp = null, cap = null, ok = false, problem = null;
   const tmpVideo = path.join(rec, 'video.mp4');
   const stopAll = async () => {
     if (cap) { const e = await cap.stop(); cap = null; if (e) console.error('recoding: ffmpeg: ' + e); }
     if (cdp) { cdp.close(); cdp = null; }
   };
-  process.on('SIGINT', async () => { await stopAll(); try { code.kill(); } catch {} process.exit(130); });
+  process.on('SIGINT', async () => {
+    await stopAll();
+    try { code.kill(); } catch {}
+    if (!flag('--keep')) { await sleep(1500); try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+    process.exit(130);
+  });
 
   try {
     cdp = await connect(port, 120000);
@@ -452,13 +540,15 @@ async function render() {
       for (let i = 0; i < 20 && !(moved = winHide(code.pid, c.width, c.height, fg)); i++) await sleep(500);
       if (!moved) console.warn('recoding: could not move the VS Code window off-screen; it is still recorded correctly');
     }
-    if (!(await waitFile(files.readyFile, 180000, () => codeGone))) throw new Error('VS Code did not start the player (see ' + files.logFile + ')');
+    if (!(await waitFile(files.readyFile, 180000, () => codeGone))) throw new Error('VS Code did not start the player');
     cap = await capture(cdp, tmpVideo, c);
     await sleep(800);
     fs.writeFileSync(files.goFile, '1');
     console.log('recoding: recording...');
-    if (!(await waitFile(files.doneFile, est * 2 + 300000, () => codeGone))) throw new Error('replay did not finish (VS Code closed or timed out)');
-    ok = readOr(files.doneFile) === 'ok';
+    problem = await waitDone(files, () => codeGone, est * squeeze * 3 + 600000);
+    ok = !problem && readOr(files.doneFile) === 'ok';
+  } catch (e) {
+    problem = e.message; // still save whatever was recorded
   } finally {
     await stopAll();
     if (!codeGone) await Promise.race([exited(code), sleep(15000)]);
@@ -467,15 +557,72 @@ async function render() {
 
   const logTxt = readOr(files.logFile);
   if (logTxt) console.log('recoding: player log:\n' + logTxt);
-  if (!fs.existsSync(tmpVideo)) die('no video was produced');
+  if (!fs.existsSync(tmpVideo)) throw new Error(problem || 'no video was produced');
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-  fs.copyFileSync(tmpVideo, outAbs);
-  if (!flag('--keep')) fs.rmSync(tmp, { recursive: true, force: true });
-  else console.log('recoding: kept temp files in ' + tmp);
-  console.log(`recoding: ${ok ? 'done' : 'finished with errors'} -> ${outAbs}`);
+  const write = (to) => {
+    if (squeeze <= 1.001) return fs.copyFileSync(tmpVideo, to);
+    const r = spawnSync(c.ffmpegPath, ['-y', '-loglevel', 'error', '-i', tmpVideo, '-vf', `setpts=PTS/${squeeze}`, '-r', String(c.fps),
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', to], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error('ffmpeg could not speed up the video: ' + (r.stderr || r.error));
+  };
+  let out = outAbs;
+  try { write(out); } catch (e) { // e.g. the old video is open in a player
+    out = outAbs.replace(/(\.\w+)?$/, `-${Date.now()}$1`);
+    console.warn(`recoding: could not write ${outAbs} (${e.message.split('\n')[0]}), saving as ${out}`);
+    write(out);
+  }
+  if (!pastOutputs.has(path.resolve(out))) fs.appendFileSync(outList, path.relative(ROOT, out) + '\n');
+  if (problem) console.error('recoding: ' + problem + ' - the video has everything up to that point');
+  console.log(`recoding: ${ok ? 'done' : 'finished with errors'} -> ${out}`);
+  return ok;
 }
 
-const cmds = { start, stop, status, render };
+function agentCmd(which) {
+  const agent = opt('--agent');
+  if (!agent) die(`usage: recoding ${which} --agent cursor|gemini|codex|copilot`);
+  const r = require('./agents')[which](ROOT, agent);
+  if (which === 'init') console.log(`recoding: hook added to ${r.file}. ${r.note}\nThen: "recoding start", code with ${agent}, "recoding stop", "recoding render".`);
+  else console.log(r.removed ? `recoding: hook removed from ${r.file}${r.deleted ? ' (file deleted)' : ''}` : `recoding: no ${r.file} here`);
+}
+
+// For agents without hooks, or your own typing: records file edits only (no reads or commands).
+function watch() {
+  const crypto = require('crypto');
+  const snap = new Map(), timers = new Map();
+  const skip = (rel) => rel.split('/').some((p) => EXCLUDE.has(p)) || isSecretFile(rel);
+  const text = (abs) => { try { const st = fs.statSync(abs); if (!st.isFile() || st.size > 2 * 1024 * 1024) return undefined; const s = fs.readFileSync(abs, 'utf8'); return s.includes('\0') ? undefined : s; } catch { return null; } };
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const abs = path.join(d, e.name), rel = path.relative(ROOT, abs).split(path.sep).join('/');
+      if (skip(rel)) continue;
+      if (e.isDirectory()) walk(abs);
+      else if (e.isFile()) { const s = text(abs); if (typeof s === 'string') snap.set(rel, s); }
+    }
+  };
+  walk(ROOT);
+  const seen = (rel) => {
+    const now = text(path.join(ROOT, rel));
+    if (now === undefined || now === null || now === snap.get(rel)) return;
+    if (fs.existsSync(path.join(DIR, 'active'))) {
+      fs.mkdirSync(path.join(DIR, 'base'), { recursive: true });
+      const id = crypto.createHash('sha1').update(rel).digest('hex');
+      try { fs.writeFileSync(path.join(DIR, 'base', id + '.json'), JSON.stringify({ file: rel, content: snap.has(rel) ? snap.get(rel) : null }), { flag: 'wx' }); } catch {}
+      fs.appendFileSync(path.join(DIR, 'timeline.jsonl'), JSON.stringify({ t: Date.now(), type: 'edit', file: rel, content: now }) + '\n');
+      console.log('recoding: edit ' + rel);
+    }
+    snap.set(rel, now);
+  };
+  fs.watch(ROOT, { recursive: true }, (_, name) => {
+    if (!name) return;
+    const rel = String(name).split(path.sep).join('/');
+    if (skip(rel)) return;
+    clearTimeout(timers.get(rel));
+    timers.set(rel, setTimeout(() => seen(rel), 300)); // editors write in bursts
+  });
+  console.log(`recoding: watching ${snap.size} files in ${ROOT} (edits are recorded while "recoding start" is on; Ctrl+C to quit)`);
+}
+
+const cmds = { start, stop, status, render, watch, init: () => agentCmd('init'), uninstall: () => agentCmd('uninstall') };
 const fn = cmds[args[0]];
-if (!fn) die('usage: recoding.js <start [--fresh] | stop | status | render [--dry-run] [--speed N] [--out FILE] [--keep]>');
+if (!fn) die('usage: recoding <start [--fresh] | stop | status | render [--dry-run] [--speed N | --target 5m] [--out FILE] [--keep] | watch | init --agent NAME | uninstall --agent NAME>');
 Promise.resolve(fn()).catch((e) => die(e.message));

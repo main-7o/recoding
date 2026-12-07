@@ -89,7 +89,7 @@ test('similar lines get copy-pasted and edited, long identifiers autocompleted',
   const after = TESTS + "\ntest('adds big numbers', () => {\n  assert.strictEqual(add(1000, 2000), 3000);\n});\n";
   let copies = 0, completes = 0;
   for (let seed = 1; seed <= 20; seed++) {
-    const acts = plan(TESTS, after, { seed, copyRate: seed % 2, completeRate: 1 });
+    const acts = plan(TESTS, after, { seed, copyRate: seed % 2, completeRate: 1, blockRate: 0 });
     assert.strictEqual(simulate(TESTS, acts), after);
     copies += acts.filter((a) => a.k === 'copy').length;
     completes += acts.filter((a) => a.k === 'complete').length;
@@ -114,5 +114,47 @@ test('typing() reproduces a command line with corrections', () => {
   for (let seed = 1; seed <= 30; seed++) {
     const acts = typing('npm run test -- --watch', { seed, typoRate: 0.3 });
     assert.strictEqual(simulate('', acts), 'npm run test -- --watch');
+  }
+});
+
+test('similar blocks are copied, pasted and edited instead of retyped', () => {
+  const fn = (i) => `export function handler${i}(req, res) {\n  const id = req.params.id${i};\n  res.json({ ok: true, id, n: ${i} });\n}\n`;
+  const before = fn(0) + '\n';
+  const after = Array.from({ length: 12 }, (_, i) => fn(i)).join('\n') + '\n';
+  const acts = plan(before, after, { seed: 3 });
+  assert.strictEqual(simulate(before, acts), after);
+  assert.ok(acts.filter((a) => a.how === 'block').length >= 8, 'most handlers copied as blocks');
+  for (let seed = 1; seed <= 30; seed++) { // blocks pasted in the middle, with slips, reordered neighbours
+    const mid = fn(0) + '\n' + fn(1) + '\n';
+    const tgt = fn(0) + '\n' + fn(7).replace('ok: true', 'ok: false') + '\n' + fn(1) + '\nconst done = 1;\n';
+    const o = { seed, typoRate: 0.2, reviseRate: 0.3, peekRate: 0.3, copyRate: seed % 2 };
+    assert.strictEqual(simulate(mid, plan(mid, tgt, o)), tgt);
+    assert.strictEqual(simulate(tgt, plan(tgt, mid + tgt, o)), mid + tgt);
+  }
+  const typed = duration(plan(before, after, { seed: 3, blockRate: 0 }));
+  assert.ok(duration(acts) < typed * 0.6, 'block copy is much faster than typing every line');
+});
+
+test('long insertions type a head and paste the rest, with no cliff at pasteChars', () => {
+  const body = (n) => Array.from({ length: n }, (_, i) => `const value${i} = compute(${i}, 'x');`).join('\n') + '\n';
+  const d = (s) => { const acts = plan('', s, { seed: 5, blockRate: 0 }); assert.strictEqual(simulate('', acts), s); return duration(acts); };
+  const small = d(body(150)), big = d(body(400)), huge = d(body(1200));
+  assert.ok(body(150).length < 6000 && body(400).length > 6000);
+  assert.ok(big >= small * 0.9, 'just over the limit is not suddenly instant');
+  assert.ok(huge < big * 1.5, 'beyond the limit, extra text is pasted');
+});
+
+test('big refactors: renames go through replace-all, moved code is cut and pasted', () => {
+  const gen = (n) => Array.from({ length: n }, (_, i) => (i % 20 === 0 ? `function block${i}(a, b) {` : i % 20 === 19 ? '}\n' : `  const v${i} = helperValue(a, ${i}) + b;`)).join('\n') + '\n';
+  const big = gen(2000), lines = big.split('\n');
+  const moved = [...lines.slice(400, 441), ...lines.slice(0, 400), ...lines.slice(441)].join('\n');
+  let some = big;
+  for (let k = 0; k < 50; k++) some = some.split(`v${k * 37 + 1} `).join(`renamed${k} `);
+  for (const [after, maxSec] of [[big.split('helperValue').join('computeThing'), 30], [moved, 30], [moved.split('helperValue').join('computeThing'), 40], [some, 400]]) {
+    const t0 = Date.now();
+    const acts = plan(big, after, { seed: 2 });
+    assert.ok(Date.now() - t0 < 3000, 'planning stays fast');
+    assert.strictEqual(simulate(big, acts), after);
+    assert.ok(duration(acts) / 1000 < maxSec, `video ${Math.round(duration(acts) / 1000)}s <= ${maxSec}s`);
   }
 });

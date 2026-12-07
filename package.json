@@ -1,9 +1,14 @@
 {
   "name": "recoding",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Claude Code plugin: human-like VS Code replay video of Claude's coding session.",
+  "version": "1.1.0",
+  "description": "Turn an AI coding agent's session (Claude Code, Codex, Gemini CLI, Copilot, Cursor) into a human-like VS Code replay video.",
   "license": "MIT",
+  "author": "main-7o",
+  "repository": { "type": "git", "url": "git+https://github.com/main-7o/recoding.git" },
+  "homepage": "https://github.com/main-7o/recoding#readme",
+  "keywords": ["claude-code", "codex", "gemini-cli", "copilot", "cursor", "screencast", "vscode", "replay", "video"],
   "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test test/" }
+  "bin": { "recoding": "scripts/recoding.js" },
+  "files": ["scripts/", "player/", "README.md", "LICENSE"],
+  "scripts": { "test": "node --test test/*.test.js" }
 }

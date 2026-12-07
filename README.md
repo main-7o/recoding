@@ -1,6 +1,6 @@
 # recoding
 
-**recoding is a Claude Code plugin that turns Claude's coding session into a screen recording of the work being done by hand in VS Code: mouse, keyboard, explorer, split editors, terminal and all.**
+**recoding is a Claude Code plugin that turns Claude's coding session into a screen recording of the work being done by hand in VS Code: mouse, keyboard, explorer, split editors, terminal and all.** It also works with Codex, Gemini CLI, GitHub Copilot and Cursor, and can make a lightweight web replay instead of a video.
 
 ![recoding demo: a new file is created from the explorer and typed out, the tests fail, the bug is fixed, the tests pass](docs/demo.gif)
 
@@ -24,7 +24,8 @@ What you see in the video:
   - The speed varies, with fast bursts on familiar keywords and slower symbols.
   - Slips get noticed and fixed: a neighbouring key, swapped letters, a doubled letter, a missed letter caught a few characters later.
   - Long identifiers already in the file are finished with IntelliSense.
-  - A line similar to one above is copied, pasted and edited instead of retyped.
+  - A line similar to one above is copied, pasted and edited instead of retyped. So is a whole function or test case that looks like one already in the file.
+  - A long insertion has its first part typed and the rest pasted.
   - There are pauses before new functions, and sometimes the end of a line is deleted and rewritten.
   - The new file's last imports are sometimes added after the body.
 - **Editing like a person:**
@@ -32,6 +33,7 @@ What you see in the video:
   - A word is replaced by double-clicking it and typing.
   - Lines are deleted with Ctrl+Shift+K or Shift+↓ selection, larger ranges by mouse drag or Shift+click, small bits by holding Backspace.
   - New lines are started from the end of the line above.
+  - An identifier renamed all over a file goes through Find/Replace (Ctrl+H, replace all), and code moved elsewhere is cut and pasted.
   - The view scrolls down as typing reaches the bottom, peeks back up at earlier code, and the file is saved with Ctrl+S.
 - **Reading like a person.** Files are scrolled with the mouse wheel at reading pace, sometimes going back a little or double-clicking an identifier to highlight where it's used.
 - **Search and terminal.** Claude's searches are typed into the Search panel. Tests and commands are typed into the terminal and show their **real recorded output**: the failing run, the fix, then ↑ Enter to run it again.
@@ -40,10 +42,10 @@ What you see in the video:
 
 | | |
 |---|---|
-| Claude Code | with plugin support |
+| a coding agent | Claude Code with plugin support, or Codex, Gemini CLI, GitHub Copilot, Cursor (see below) |
 | Node.js | 22 or newer |
 | VS Code | 1.101 or newer, with the `code` command on PATH (VS Code: *Shell Command: Install 'code' command in PATH*) |
-| ffmpeg | on PATH (`winget install ffmpeg` · `brew install ffmpeg` · `apt install ffmpeg`) |
+| ffmpeg | on PATH (`winget install ffmpeg` · `brew install ffmpeg` · `apt install ffmpeg`). VS Code and ffmpeg are not needed for `--html` |
 
 Rendering is fully in the background on **Windows**, where the VS Code window is moved off-screen. On **Linux** it runs on a virtual display when `xvfb-run` is installed. On **macOS** the VS Code window stays visible, but it is captured directly, so other windows never appear in the video and you can keep working elsewhere.
 
@@ -71,7 +73,40 @@ The same commands work without Claude, from the project directory:
 node <plugin>/scripts/recoding.js status
 node <plugin>/scripts/recoding.js render --dry-run     # estimated length only
 node <plugin>/scripts/recoding.js render --speed 2 --out videos/demo.mp4
+node <plugin>/scripts/recoding.js render --target 3m     # pick the speed (and paste more) to land near 3 minutes
+node <plugin>/scripts/recoding.js render --html          # web replay instead of a video -> ./recoding.html
 ```
+
+Rendering happens in real time up to 2x, and faster videos are sped up afterwards. A 5-minute video at `--speed 4` takes roughly 10 to 12 minutes to render. If anything goes wrong mid-way, the part recorded so far is still saved.
+
+## Web replay
+
+`render --html` writes a single HTML file (usually tens of KB) that replays the session in a browser with the Monaco editor: the same planned typing, selections, copy-paste and terminal output, with play/pause, seeking, speed and a clickable timeline of steps. It needs no VS Code or ffmpeg to make, and opens anywhere or can be hosted as a static page (GitHub Pages, any web server). The editor is loaded from cdn.jsdelivr.net, so viewing needs an internet connection.
+
+GitHub READMEs can't run scripts, so link to the hosted page from an image (for example a GIF made from the video).
+
+## Other coding agents
+
+recoding records through each agent's own hooks. From your project directory, using a clone of this repository:
+
+```
+node path/to/recoding/scripts/recoding.js init --agent codex      # or gemini, copilot, cursor
+node path/to/recoding/scripts/recoding.js start
+... let the agent work ...
+node path/to/recoding/scripts/recoding.js stop
+node path/to/recoding/scripts/recoding.js render
+```
+
+`init` copies the hook into `.recoding/bin` and adds it to the agent's project config, keeping whatever is there. `uninstall --agent <name>` takes it out again.
+
+| agent | config written | notes |
+|---|---|---|
+| Codex | `.codex/hooks.json` | trust the hook once with `/hooks` in Codex. Edits come from `apply_patch` |
+| Gemini CLI | `.gemini/settings.json` | asks once before running a new project hook |
+| GitHub Copilot | `.github/hooks/recoding.json` | Copilot CLI, cloud agent and VS Code agent, in trusted workspaces |
+| Cursor | `.cursor/hooks.json` | follows Cursor's hook format, not yet tried in Cursor itself |
+
+For anything else, including your own typing, `recoding.js watch` records file edits as they happen while recording is on (no reads or commands).
 
 ## Configuration
 
@@ -88,7 +123,8 @@ Optional `.recoding/config.json` in your project:
   "reads": true,
   "searches": true,
   "commands": true,
-  "planner": { "cpm": 420, "typoRate": 0.03, "thinkRate": 0.05, "reviseRate": 0.025, "peekRate": 0.012, "completeRate": 0.5, "copyRate": 0.6, "importsLater": 0.6, "pasteChars": 12000 },
+  "targetMinutes": null,
+  "planner": { "cpm": 420, "typoRate": 0.03, "thinkRate": 0.05, "reviseRate": 0.025, "peekRate": 0.012, "completeRate": 0.5, "copyRate": 0.6, "blockRate": 0.8, "importsLater": 0.6, "pasteChars": 6000 },
   "vscodeSettings": { "workbench.colorTheme": "Default Light Modern", "editor.fontSize": 16 },
   "prompts": { "bash": "$ " },
   "codePath": "code",
@@ -100,12 +136,13 @@ Optional `.recoding/config.json` in your project:
 | key | meaning |
 |---|---|
 | `speed` | divides every delay. 2 makes the video about half as long |
+| `targetMinutes` | aim for this video length instead of a fixed speed (same as `--target`) |
 | `width` / `height` | video size; VS Code is laid out at exactly this size whatever your screen is |
 | `background` | keep the VS Code window off-screen while rendering |
 | `planner.cpm` | typing speed in characters per minute |
 | `planner.typoRate` / `thinkRate` / `reviseRate` / `peekRate` | how often slips, thinking pauses, retyped line endings and glances up the file happen |
-| `planner.completeRate` / `copyRate` | how often long identifiers are finished with IntelliSense, and similar lines are copy-pasted and edited |
-| `planner.pasteChars` | insertions longer than this are pasted. Lockfiles, `.min.js`, `.svg` and `.csv` files are always pasted |
+| `planner.completeRate` / `copyRate` / `blockRate` | how often long identifiers are finished with IntelliSense, similar lines are copy-pasted and edited, and similar blocks (functions, tests) are |
+| `planner.pasteChars` | an insertion longer than this has its first part typed and the rest pasted. Lockfiles, `.min.js`, `.svg` and `.csv` files are always pasted |
 | `reads` / `searches` / `commands` | turn replay of Read, Grep and shell commands on or off |
 | `vscodeSettings` | any VS Code settings for the recording window (theme, font, zoom, ...) |
 | `prompts` | the terminal prompt per shell |
@@ -129,15 +166,16 @@ Claude Code ──hooks──▶ .recoding/timeline.jsonl + base/      capture: 
 - `.recoding/` ignores itself through its own `.gitignore`, so your repository's `.gitignore` isn't touched.
 - Rendering never touches your project. The replay runs on a temporary copy, in a separate VS Code profile with its own settings and no extensions of yours, and your clipboard is never used.
 - Only the VS Code window is recorded, never your desktop, notifications or other windows.
+- Secrets are kept out: `.env` files, keys and credential files are never recorded or shown, and tokens (API keys, GitHub/AWS/Slack tokens, private keys, `PASSWORD=...`) in files and command output are replaced with `[REDACTED]`, both when capturing and when rendering. Check the result before you share it all the same.
 - Real paths and your user name in recorded command output are replaced with `C:\Users\dev\projects\<name>` (or `/home/dev/projects/<name>`), and the terminal prompt is generic.
 - Every edit is checked against the recorded file. If a keystroke ever lands differently, the text is corrected and the rest of the replay continues from the right state.
 
 ## Limitations
 
-- Only changes made through Write, Edit and MultiEdit are typed out. Files created or changed by shell commands (generators, formatters, `npm install`) are simply there from the start, and multi-line shell scripts aren't replayed.
+- Only changes made through the agent's file tools (Write, Edit, MultiEdit, or the other agents' equivalents) are typed out. Files created or changed by shell commands (generators, formatters, `npm install`) are simply there from the start, and multi-line shell scripts aren't replayed.
 - `node_modules`, `.git`, `dist`, `build` and similar folders, and files over 50 MB, aren't copied into the replay workspace.
 - Terminal output is the recorded output, shown as the command's result. Commands aren't re-run.
-- Only VS Code is supported (not Visual Studio or JetBrains IDEs). It has been tested on Windows; macOS and Linux follow the same code path, but haven't been verified end to end.
+- Only VS Code is supported (not Visual Studio or JetBrains IDEs). It has been tested on Windows; macOS and Linux follow the same code path, but haven't been verified end to end. CI runs the tests and a dry run on all three.
 
 ## Responsible use
 
@@ -146,7 +184,8 @@ recoding is made for demos, tutorials, devlogs and content about AI-assisted dev
 ## Development
 
 ```
-npm test        # planner + hook tests (node:test, no dependencies)
+npm test                              # planner, hooks, agents, redaction, web player (node:test, no dependencies)
+node test/e2e/scenario.js <empty-dir>   # a recorded session full of edge cases, ready to render
 ```
 
 `test/planner.test.js` checks, over many random edits, that replaying the planned keystrokes reproduces the target file exactly.

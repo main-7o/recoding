@@ -14,7 +14,8 @@ const DEFAULTS = {
   completeRate: 0.5,   // chance of finishing a known long identifier via autocomplete
   copyRate: 0.6,       // chance of copy-pasting a similar line from above and editing it
   importsLater: 0.6,   // chance, for new files, of adding the last imports after the body
-  pasteChars: 12000,   // longer insertions are pasted instead of typed
+  blockRate: 0.8,      // chance of copy-pasting a similar multi-line block (function, test) and editing it
+  pasteChars: 6000,    // an insertion longer than this has its first ~pasteChars typed and the rest pasted
   seed: 1,
 };
 
@@ -204,6 +205,13 @@ function deleteRange(text, ds, dl, willType, r, acts, at = (p) => p) {
 
 function typeText(ins, text, startOff, o, r, acts) {
   const base = 60000 / o.cpm;
+  const cut = ins.length > o.pasteChars ? ins.lastIndexOf('\n', o.pasteChars) + 1 : 0;
+  if (cut > 0 && !GENERATED.test(o.file || '')) { // long insertion: type the head, paste the rest (no all-or-nothing cliff)
+    typeText(ins.slice(0, cut), text, startOff, o, r, acts);
+    acts.push({ k: 'pause', d: 800 + r() * 1500 });
+    acts.push({ k: 'paste', t: ins.slice(cut), d: 250 });
+    return;
+  }
   if (ins.length > o.pasteChars || GENERATED.test(o.file || '') || /[^\n]{400}/.test(ins)) {
     acts.push({ k: 'pause', d: 800 + r() * 1500 });
     acts.push({ k: 'paste', t: ins, d: 250 });
@@ -273,6 +281,66 @@ function typeText(ins, text, startOff, o, r, acts) {
   }
 }
 
+// How alike two line blocks are (0..1); same first-line indent and similar length required.
+function blockScore(src, dst) {
+  const ind = (l) => l.match(/^[ \t]*/)[0];
+  if (ind(src[0]) !== ind(dst[0]) || Math.abs(src.length - dst.length) > Math.max(1, dst.length >> 2)) return 0;
+  let same = 0;
+  for (let k = 0; k < Math.min(src.length, dst.length); k++) {
+    const a = src[k].trim(), b = dst[k].trim();
+    const [p, s] = affix(a, b);
+    same += a === b ? 1 : (p + s) / Math.max(a.length, b.length, 1);
+  }
+  return same / Math.max(src.length, dst.length);
+}
+
+// Inserts `ins` at text[ds]. A new block (function, test case, ...) that looks like one already in
+// the file is done the way people do it: copy that block, paste, then edit the differences.
+function insertText(ins, text, ds, o, r, acts) {
+  const pieces = ins.split('\n');
+  for (let li = 0, off = 0; li < pieces.length; off += pieces[li].length + 1, li++) {
+    if (!o.blockRate || !(li > 0 || ds === 0 || text[ds - 1] === '\n') || !BLOCK.test(pieces[li])) continue;
+    let e = li + 1;
+    while (e < pieces.length && pieces[e].trim()) e++;
+    const dst = pieces.slice(li, e), blockText = dst.join('\n') + (e < pieces.length ? '\n' : '');
+    if (dst.length < 3 || blockText.length < 80) continue;
+    const pre = ins.slice(0, off), cur = text.slice(0, ds) + pre + text.slice(ds);
+    const lines = cur.split('\n');
+    let best = 0.7, src = null;
+    for (let j = 0; j < lines.length; j++) {
+      if (!BLOCK.test(lines[j])) continue;
+      let e2 = j + 1;
+      while (e2 < lines.length && lines[e2].trim()) e2++;
+      if (e2 >= lines.length) continue; // the line after it must exist to select whole lines
+      const sc = blockScore(lines.slice(j, e2), dst);
+      if (sc > best) { best = sc; src = [j, e2]; }
+    }
+    if (!src || r() >= o.blockRate) continue;
+    if (pre) typeText(pre, text, ds, o, r, acts);
+    const p = ds + pre.length, clip = lines.slice(src[0], src[1]).join('\n') + '\n';
+    acts.push({ k: 'select', how: 'block', from: { line: src[0], ch: 0 }, to: { line: src[1], ch: 0 }, d: 400 + r() * 600 });
+    acts.push({ k: 'copy', d: 150 + r() * 200 });
+    acts.push({ k: 'move', pos: lineCol(cur, p), d: 300 + r() * 400 });
+    acts.push({ k: 'paste', d: 150 + r() * 150 });
+    const want = cur.slice(0, p) + blockText + cur.slice(p), sub = { ...o, blockRate: 0 };
+    let t = cur.slice(0, p) + clip + cur.slice(p);
+    // fix line by line: a line diff would merge neighbouring changed lines into one big retype
+    const L0 = lineCol(cur, p).line, src0 = lines.slice(src[0], src[1]);
+    if (src0.length === dst.length) for (let k = 0; k < dst.length; k++) {
+      if (src0[k] === dst[k]) continue;
+      const tl = t.split('\n');
+      tl[L0 + k] = dst[k];
+      t = planStage(t, tl.join('\n'), sub, r, acts);
+    }
+    if (t !== want) planStage(t, want, sub, r, acts);
+    const end = p + blockText.length, rest = ins.slice(off + blockText.length);
+    if (rest) acts.push({ k: 'move', pos: lineCol(want, end), d: 200 + r() * 300 }); // editing left the caret inside the block
+    return insertText(rest, want, end, o, r, acts);
+  }
+  if (ins) typeText(ins, text, ds, o, r, acts);
+  return text.slice(0, ds) + ins + text.slice(ds);
+}
+
 function planStage(text, target, o, r, acts) {
   let delta = 0;
   for (const h of diffHunks(text, target)) {
@@ -292,12 +360,69 @@ function planStage(text, target, o, r, acts) {
     if (dl) text = deleteRange(text, ds, dl, !!ins, r, acts);
     if (ins) {
       if (dl && acts[acts.length - 1].k === 'bs' && ins.length > 3 && r() < 0.2) acts.push({ k: 'pause', d: 600 + r() * 1500 }); // think before retyping
-      typeText(ins, text, ds, o, r, acts);
-      text = text.slice(0, ds) + ins + text.slice(ds);
+      text = insertText(ins, text, ds, o, r, acts);
     }
     delta += h.text.length - h.oldLen;
   }
   if (text.length < 300000) acts.push({ k: 'check', t: text });
+  return text;
+}
+
+const cost = (text, target) => diffHunks(text, target).reduce((n, h) => n + h.oldLen + h.text.length, 0);
+
+// Refactors people don't do by hand: an identifier renamed in many places goes through
+// Find/Replace (Ctrl+H, replace all); a run of lines moved elsewhere is cut and pasted.
+function refactor(text, target, r, acts) {
+  for (let round = 0; round < 5; round++) {
+    const hunks = diffHunks(text, target);
+    const pairs = new Map();
+    for (const h of hunks) {
+      const ol = text.slice(h.start, h.start + h.oldLen).split('\n'), nl = h.text.split('\n');
+      if (ol.length !== nl.length) continue;
+      for (let k = 0; k < ol.length; k++) {
+        let [p, s] = affix(ol[k], nl[k]);
+        while (p > 0 && /[\w$]/.test(ol[k][p - 1])) p--;
+        while (s > 0 && /[\w$]/.test(ol[k][ol[k].length - s])) s--;
+        const x = ol[k].slice(p, ol[k].length - s), y = nl[k].slice(p, nl[k].length - s);
+        if (WORD.test(x) && WORD.test(y)) pairs.set(x + ' ' + y, (pairs.get(x + ' ' + y) || 0) + 1);
+      }
+    }
+    const before = cost(text, target);
+    let done = false;
+    for (const [pair, n] of [...pairs].sort((a, b) => b[1] - a[1]).slice(0, 3)) {
+      if (n < 3) break;
+      const [x, y] = pair.split(' ');
+      const t2 = text.split(x).join(y); // what case-sensitive replace-all does
+      if (cost(t2, target) < before * 0.7) {
+        acts.push({ k: 'replace', from: x, to: y, d: 600 + r() * 1200 }, { k: 'check', t: t2 });
+        text = t2; done = true; break;
+      }
+    }
+    if (done) continue;
+    // a deleted run of whole lines that reappears verbatim elsewhere: cut and paste it
+    // (the line diff often splits a move as a rotation: same lines, different start)
+    const key = (s) => s.split('\n').sort().join('\n');
+    let del = null, ins = null;
+    for (const h of hunks) {
+      const old = text.slice(h.start, h.start + h.oldLen);
+      if (!h.oldLen || h.text || old.split('\n').length <= 4 || !old.endsWith('\n') || !(h.start === 0 || text[h.start - 1] === '\n')) continue;
+      ins = hunks.find((g) => !g.oldLen && g.text.length === old.length && key(g.text) === key(old));
+      if (ins) { del = h; break; }
+    }
+    if (!del) break;
+    const moved = text.slice(del.start, del.start + del.oldLen);
+    const rest = text.slice(0, del.start) + text.slice(del.start + del.oldLen);
+    const near = ins.start > del.start ? ins.start - del.oldLen : ins.start;
+    // paste where the result matches the target exactly, else at the start of the line nearest the insertion
+    let at = rest.lastIndexOf('\n', near - 1) + 1;
+    for (let q = Math.max(0, near - moved.length - 1); q <= Math.min(rest.length, near + moved.length); q++) {
+      if ((q === 0 || rest[q - 1] === '\n') && rest.slice(0, q) + moved + rest.slice(q) === target) { at = q; break; }
+    }
+    acts.push({ k: 'select', how: 'block', from: lineCol(text, del.start), to: lineCol(text, del.start + del.oldLen), d: 500 + r() * 800 });
+    acts.push({ k: 'copy', d: 150 + r() * 200 }, { k: 'del', d: 200 + r() * 300 });
+    acts.push({ k: 'move', pos: lineCol(rest, at), look: true, d: 600 + r() * 900 }, { k: 'paste', d: 200 + r() * 200 });
+    text = rest.slice(0, at) + moved + rest.slice(at);
+  }
   return text;
 }
 
@@ -310,7 +435,7 @@ function plan(before, after, opts) {
   const stages = [];
   if (!b && r() < o.importsLater) { const mid = holdBackImports(a, r); if (mid) stages.push(mid); }
   stages.push(a);
-  let text = b;
+  let text = b ? refactor(b, a, r, acts) : b;
   for (const t of stages) text = planStage(text, t, o, r, acts);
   acts.push({ k: 'save', d: 300 + r() * 700 });
   return acts;
@@ -341,6 +466,7 @@ function simulate(before, acts) {
     else if (a.k === 'ins' || a.k === 'complete') insert(a.t);
     else if (a.k === 'paste') insert(a.t !== undefined ? a.t : clip);
     else if (a.k === 'bs') { const o = off(cur); text = text.slice(0, o - 1) + text.slice(o); cur = lineCol(text, o - 1); }
+    else if (a.k === 'replace') text = text.split(a.from).join(a.to);
     else if (a.k === 'check' && a.t !== text) throw new Error('plan drifted from its own checkpoint');
   }
   return text;

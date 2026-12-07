@@ -3,7 +3,7 @@
   "displayName": "recoding player",
   "description": "Replays a recorded Claude Code session like a human typing. Installed automatically by the recoding plugin into an isolated VS Code profile.",
   "publisher": "recoding",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "license": "MIT",
   "engines": { "vscode": "^1.101.0" },
   "main": "./extension.js",
